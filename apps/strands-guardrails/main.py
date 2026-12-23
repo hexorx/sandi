@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import os
+import ast
 import json
+import os
 from typing import Any
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
@@ -47,7 +48,16 @@ def _proxy_verdict(value: Any) -> dict[str, Any] | None:
         try:
             return _proxy_verdict(json.loads(value))
         except (json.JSONDecodeError, TypeError):
-            return None
+            # LiteLLM currently embeds the proxy body with Python repr in its
+            # exception message. literal_eval accepts only Python literals.
+            body_start = value.find("{")
+            if body_start < 0:
+                return None
+            try:
+                parsed = ast.literal_eval(value[body_start:])
+            except (SyntaxError, ValueError):
+                return None
+            return _proxy_verdict(parsed)
     else:
         model_dump = getattr(value, "model_dump", None)
         if callable(model_dump):

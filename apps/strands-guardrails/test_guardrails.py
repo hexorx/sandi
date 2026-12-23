@@ -35,6 +35,16 @@ class LiteLLMGuardrailTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(marker)["decision"], "allow")
         self.assertIn("\\u001eSANDI_GUARDRAIL:", chunks[0])
 
+    async def test_allow_verdict_is_attached_before_a_later_usage_chunk(self):
+        async def response():
+            yield {"id": "stream-finish", "choices": [{"index": 0, "delta": {"content": "Safe."}, "finish_reason": "stop"}]}
+            yield {"id": "stream-finish", "choices": [], "usage": {"completion_tokens": 1}}
+
+        chunks = [json.loads(chunk) async for chunk in stream_with_verdict(response())]
+        first_content = chunks[0]["choices"][0]["delta"]["content"]
+        self.assertIn(VERDICT_MARKER, first_content)
+        self.assertEqual(json.loads(first_content.split(VERDICT_MARKER, 1)[1])["decision"], "allow")
+
     async def test_blocked_stream_chunk_is_json_text_for_litellm_proxy(self):
         async def response():
             yield {"id": "stream-block", "choices": [{"index": 0, "delta": {"content": "demo@example.test"}}]}
@@ -137,6 +147,20 @@ class ProxyVerdictAdapterTests(unittest.TestCase):
         }
 
         self.assertEqual(_proxy_verdict({"detail": verdict}), verdict)
+
+    def test_live_bad_request_repr_exposes_proxy_verdict(self):
+        verdict = {
+            "guardrail_name": "local-pattern-guardrail",
+            "decision": "block",
+            "details": "Email detector blocked input.",
+            "guardrails": [],
+        }
+
+        class BadRequestError(Exception):
+            pass
+
+        error = BadRequestError(f"Litellm_proxyException - {verdict!r}")
+        self.assertEqual(_exception_proxy_verdict(error), verdict)
 
 
 class StreamingTests(unittest.IsolatedAsyncioTestCase):
