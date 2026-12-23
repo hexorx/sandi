@@ -1,10 +1,11 @@
 import json
 import unittest
+from unittest.mock import patch
 
 from guardrails import blocked, inspect
-from guardrail_streaming import VERDICT_MARKER
+from guardrail_streaming import VERDICT_MARKER, stream_with_verdict
 from litellm_guardrail import LocalPatternGuardrail
-from main import _proxy_verdict, _without_verdict_marker
+from main import _exception_proxy_verdict, _proxy_verdict, _without_verdict_marker, live_answer
 from streaming import GuardedAnswer, ProxyGuardrailBlocked, demo_events
 
 
@@ -19,6 +20,31 @@ class GuardrailTests(unittest.TestCase):
 
 
 class LiteLLMGuardrailTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stream_chunks_are_json_text_for_litellm_proxy(self):
+        async def response():
+            yield {"id": "stream-json", "choices": [{"index": 0, "delta": {"content": "Safe."}}]}
+
+        chunks = [chunk async for chunk in stream_with_verdict(response())]
+        # LiteLLM v1.80.11 JSON-encodes BaseModels, passes strings through, and
+        # interpolates other values with Python repr. Parse exactly what its SSE
+        # wrapper sends so a dict regression fails on its single quotes.
+        proxy_data = [chunk if isinstance(chunk, str) else str(chunk) for chunk in chunks]
+        parsed = [json.loads(chunk) for chunk in proxy_data]
+        self.assertEqual(parsed[0]["choices"][0]["delta"]["content"].split(VERDICT_MARKER, 1)[0], "Safe.")
+        marker = parsed[0]["choices"][0]["delta"]["content"].split(VERDICT_MARKER, 1)[1]
+        self.assertEqual(json.loads(marker)["decision"], "allow")
+        self.assertIn("\\u001eSANDI_GUARDRAIL:", chunks[0])
+
+    async def test_blocked_stream_chunk_is_json_text_for_litellm_proxy(self):
+        async def response():
+            yield {"id": "stream-block", "choices": [{"index": 0, "delta": {"content": "demo@example.test"}}]}
+
+        chunks = [chunk async for chunk in stream_with_verdict(response())]
+        self.assertEqual(len(chunks), 1)
+        parsed = json.loads(chunks[0])
+        self.assertEqual(parsed["guardrail_verdict"]["decision"], "block")
+        self.assertNotIn("demo@example.test", chunks[0])
+
     async def test_custom_pre_call_hook_allows_safe_prompt(self):
         callback = LocalPatternGuardrail()
 
@@ -51,11 +77,12 @@ class LiteLLMGuardrailTests(unittest.IsolatedAsyncioTestCase):
 
         result = [item async for item in callback.async_post_call_streaming_iterator_hook(None, response(), {})]
 
-        terminal_content = result[0]["choices"][0]["delta"]["content"]
+        terminal_chunk = json.loads(result[0])
+        terminal_content = terminal_chunk["choices"][0]["delta"]["content"]
         answer, embedded_verdict = _without_verdict_marker(terminal_content)
         self.assertEqual(answer, "Safe answer.")
-        self.assertEqual(result[-1]["choices"][0]["finish_reason"], "stop")
-        verdict = result[-1]["guardrail_verdict"]
+        self.assertEqual(terminal_chunk["choices"][0]["finish_reason"], "stop")
+        verdict = terminal_chunk["guardrail_verdict"]
         self.assertEqual(embedded_verdict, verdict)
         self.assertEqual(verdict["decision"], "allow")
         self.assertEqual(verdict["guardrails"][0]["name"], "email detector")
@@ -71,16 +98,27 @@ class LiteLLMGuardrailTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(result), 1)
         self.assertNotIn(secret, str(result))
-        self.assertEqual(result[0]["choices"][0]["finish_reason"], "content_filter")
-        verdict = result[0]["guardrail_verdict"]
+        chunk = json.loads(result[0])
+        self.assertEqual(chunk["choices"][0]["finish_reason"], "content_filter")
+        verdict = chunk["guardrail_verdict"]
         self.assertEqual(verdict["decision"], "block")
         self.assertEqual(verdict["guardrails"][0]["name"], "email detector")
-        marker = result[0]["choices"][0]["delta"]["content"]
+        marker = chunk["choices"][0]["delta"]["content"]
         self.assertTrue(marker.startswith(VERDICT_MARKER))
         self.assertEqual(json.loads(marker[len(VERDICT_MARKER):]), verdict)
 
 
 class ProxyVerdictAdapterTests(unittest.TestCase):
+    def test_exception_group_exposes_nested_proxy_verdict(self):
+        verdict = {"guardrail_name": "local-pattern-guardrail", "decision": "block", "guardrails": []}
+
+        class ProxyError(Exception):
+            def __init__(self, body):
+                self.body = body
+
+        error = ExceptionGroup("unhandled errors in a TaskGroup", [ProxyError({"detail": verdict})])
+        self.assertEqual(_exception_proxy_verdict(error), verdict)
+
     def test_strands_marker_is_removed_from_answer_and_adapted(self):
         verdict = {"guardrail_name": "local-pattern-guardrail", "decision": "allow", "guardrails": []}
         text = f"Safe answer.{VERDICT_MARKER}{json.dumps(verdict)}"
@@ -102,6 +140,36 @@ class ProxyVerdictAdapterTests(unittest.TestCase):
 
 
 class StreamingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_grouped_proxy_input_block_emits_guardrail_and_done_events(self):
+        verdict = {
+            "guardrail_name": "local-pattern-guardrail",
+            "decision": "block",
+            "details": "Email detector blocked input.",
+            "guardrails": [{"name": "email detector", "decision": "block", "details": "Email detected."}],
+        }
+
+        class ProxyError(Exception):
+            body = {"detail": verdict}
+
+        class FailingAgent:
+            def __init__(self, model):
+                pass
+
+            async def stream_async(self, prompt):
+                raise ExceptionGroup("unhandled errors in a TaskGroup", [ProxyError()])
+                yield  # Make this an async generator.
+
+        with patch("main.Agent", FailingAgent):
+            events = [chunk.decode() async for chunk in demo_events(
+                "This passes local inspection.", mock=False,
+                get_answer=lambda: live_answer("This passes local inspection."),
+            )]
+
+        self.assertIn('event: guardrail', events[0])
+        self.assertIn('"stage":"input"', events[0])
+        self.assertIn('"decision":"block"', events[0])
+        self.assertIn('event: done', events[-1])
+
     async def test_stream_emits_tokens_and_final_guardrail_result(self):
         events = [chunk.decode() async for chunk in demo_events("Summarize this note.", mock=True)]
         self.assertTrue(any("event: token" in chunk for chunk in events))

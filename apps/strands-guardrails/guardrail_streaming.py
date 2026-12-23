@@ -74,19 +74,24 @@ def verdict_chunk(chunks: list[Any], results: list[dict[str, str]]) -> dict[str,
     }
 
 
+def _proxy_json_chunk(chunk: Any) -> str:
+    """Return JSON text because LiteLLM's proxy leaves non-model chunks unencoded."""
+    return json.dumps(_chunk_dict(chunk), separators=(",", ":"))
+
+
 async def stream_with_verdict(response: AsyncIterator[Any]) -> AsyncIterator[Any]:
     """Hold all text until inspection completes, then emit text and a verdict chunk."""
     chunks = [chunk async for chunk in response]
     results = inspect("".join(_chunk_text(chunk) for chunk in chunks))
     verdict = verdict_chunk(chunks, results)
     if blocked(results):
-        yield verdict
+        yield _proxy_json_chunk(verdict)
         return
     if not chunks:
-        yield verdict
+        yield _proxy_json_chunk(verdict)
         return
     for chunk in chunks[:-1]:
-        yield chunk
+        yield _proxy_json_chunk(chunk)
     final_chunk = _chunk_dict(chunks[-1])
     for choice in final_chunk.get("choices", []):
         if choice.get("finish_reason") is None:
@@ -98,4 +103,4 @@ async def stream_with_verdict(response: AsyncIterator[Any]) -> AsyncIterator[Any
         content = delta.get("content")
         delta["content"] = (content if isinstance(content, str) else "") + verdict["choices"][0]["delta"]["content"]
     final_chunk["guardrail_verdict"] = verdict["guardrail_verdict"]
-    yield final_chunk
+    yield _proxy_json_chunk(final_chunk)

@@ -58,6 +58,29 @@ def _proxy_verdict(value: Any) -> dict[str, Any] | None:
     return None
 
 
+def _exception_proxy_verdict(error: BaseException) -> dict[str, Any] | None:
+    """Find the proxy's structured block body, including inside task groups."""
+    for value in (
+        getattr(error, "body", None),
+        getattr(error, "detail", None),
+        getattr(error, "message", None),
+        error,
+    ):
+        verdict = _proxy_verdict(value)
+        if verdict is not None:
+            return verdict
+    if isinstance(error, BaseExceptionGroup):
+        for nested in error.exceptions:
+            verdict = _exception_proxy_verdict(nested)
+            if verdict is not None:
+                return verdict
+    for nested in error.args:
+        verdict = _proxy_verdict(nested)
+        if verdict is not None:
+            return verdict
+    return None
+
+
 def _without_verdict_marker(text: str) -> tuple[str, dict[str, Any] | None]:
     if VERDICT_MARKER not in text:
         return text, None
@@ -85,11 +108,7 @@ async def live_answer(prompt: str) -> GuardedAnswer:
                 verdict = embedded_verdict or verdict
             verdict = _proxy_verdict(item) or verdict
     except Exception as error:
-        blocked_verdict = _proxy_verdict(getattr(error, "body", None))
-        if blocked_verdict is None:
-            blocked_verdict = _proxy_verdict(getattr(error, "detail", None))
-        if blocked_verdict is None:
-            blocked_verdict = _proxy_verdict(getattr(error, "message", None))
+        blocked_verdict = _exception_proxy_verdict(error)
         if blocked_verdict is not None and blocked_verdict.get("decision") == "block":
             raise ProxyGuardrailBlocked(blocked_verdict) from error
         raise
