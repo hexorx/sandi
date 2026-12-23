@@ -90,17 +90,27 @@ async def stream_with_verdict(response: AsyncIterator[Any]) -> AsyncIterator[Any
     if not chunks:
         yield _proxy_json_chunk(verdict)
         return
-    for chunk in chunks[:-1]:
-        yield _proxy_json_chunk(chunk)
-    final_chunk = _chunk_dict(chunks[-1])
-    for choice in final_chunk.get("choices", []):
-        if choice.get("finish_reason") is None:
-            choice["finish_reason"] = "stop"
-        delta = choice.get("delta")
-        if not isinstance(delta, dict):
-            delta = {}
-            choice["delta"] = delta
-        content = delta.get("content")
-        delta["content"] = (content if isinstance(content, str) else "") + verdict["choices"][0]["delta"]["content"]
-    final_chunk["guardrail_verdict"] = verdict["guardrail_verdict"]
-    yield _proxy_json_chunk(final_chunk)
+    terminal_index = next(
+        (
+            index
+            for index, chunk in enumerate(chunks)
+            if any(_field(choice, "finish_reason") is not None for choice in (_field(chunk, "choices", []) or []))
+        ),
+        len(chunks) - 1,
+    )
+    for index, chunk in enumerate(chunks):
+        if index != terminal_index:
+            yield _proxy_json_chunk(chunk)
+            continue
+        terminal_chunk = _chunk_dict(chunk)
+        for choice in terminal_chunk.get("choices", []):
+            if choice.get("finish_reason") is None:
+                choice["finish_reason"] = "stop"
+            delta = choice.get("delta")
+            if not isinstance(delta, dict):
+                delta = {}
+                choice["delta"] = delta
+            content = delta.get("content")
+            delta["content"] = (content if isinstance(content, str) else "") + verdict["choices"][0]["delta"]["content"]
+        terminal_chunk["guardrail_verdict"] = verdict["guardrail_verdict"]
+        yield _proxy_json_chunk(terminal_chunk)
