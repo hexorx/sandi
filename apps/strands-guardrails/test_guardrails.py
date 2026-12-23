@@ -77,11 +77,12 @@ class LiteLLMGuardrailTests(unittest.IsolatedAsyncioTestCase):
 
         result = [item async for item in callback.async_post_call_streaming_iterator_hook(None, response(), {})]
 
-        terminal_content = result[0]["choices"][0]["delta"]["content"]
+        terminal_chunk = json.loads(result[0])
+        terminal_content = terminal_chunk["choices"][0]["delta"]["content"]
         answer, embedded_verdict = _without_verdict_marker(terminal_content)
         self.assertEqual(answer, "Safe answer.")
-        self.assertEqual(result[-1]["choices"][0]["finish_reason"], "stop")
-        verdict = result[-1]["guardrail_verdict"]
+        self.assertEqual(terminal_chunk["choices"][0]["finish_reason"], "stop")
+        verdict = terminal_chunk["guardrail_verdict"]
         self.assertEqual(embedded_verdict, verdict)
         self.assertEqual(verdict["decision"], "allow")
         self.assertEqual(verdict["guardrails"][0]["name"], "email detector")
@@ -97,11 +98,12 @@ class LiteLLMGuardrailTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(result), 1)
         self.assertNotIn(secret, str(result))
-        self.assertEqual(result[0]["choices"][0]["finish_reason"], "content_filter")
-        verdict = result[0]["guardrail_verdict"]
+        chunk = json.loads(result[0])
+        self.assertEqual(chunk["choices"][0]["finish_reason"], "content_filter")
+        verdict = chunk["guardrail_verdict"]
         self.assertEqual(verdict["decision"], "block")
         self.assertEqual(verdict["guardrails"][0]["name"], "email detector")
-        marker = result[0]["choices"][0]["delta"]["content"]
+        marker = chunk["choices"][0]["delta"]["content"]
         self.assertTrue(marker.startswith(VERDICT_MARKER))
         self.assertEqual(json.loads(marker[len(VERDICT_MARKER):]), verdict)
 
